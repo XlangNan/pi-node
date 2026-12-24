@@ -17,18 +17,31 @@ busy() { [ -n "$(ss -H -ln"$1" "sport = :$2")" ]; }   # $1: t 或 u
 . /etc/os-release
 [ "$ID" = ubuntu ] && dpkg --compare-versions "$VERSION_ID" ge 22.04 || die "仅支持 Ubuntu 22.04 及以上"
 
-# ---------- 允许 root 使用公钥登录 ----------
+# ---------- 开启 root 登录 ----------
+apply_ssh() {   # $1: 文件名  $2: 内容  $3: 期望的 permitrootlogin 正则
+    local d=/etc/ssh/sshd_config.d eff
+    rm -f "$d/00-root-key.conf" "$d/00-root-login.conf"
+    # 00 开头: sshd 以先读到的值为准
+    printf '%b' "$2" > "$d/$1"
+    mkdir -p /run/sshd
+    if ! sshd -t; then rm -f "$d/$1"; die "SSH 配置检查失败，已撤销改动"; fi
+    systemctl try-reload-or-restart ssh
+    # 先存进变量: pipefail 下 grep -q 提前退出会造成误报
+    eff=$(sshd -T)
+    grep -qE "^permitrootlogin ($3)" <<<"$eff" \
+        || die "root 登录设置未生效，当前值: $(grep '^permitrootlogin' <<<"$eff")"
+    if [ "$LOGIN" = 2 ]; then
+        grep -q '^passwordauthentication yes' <<<"$eff" || die "密码登录未生效，请检查 /etc/ssh/sshd_config"
+    fi
+}
+
 enable_root_key() {
-    local user home src keys f=/root/.ssh/authorized_keys
-    user=${SUDO_USER:-root}
-    home=$(getent passwd "$user" | cut -d: -f6)
+    local home src keys f=/root/.ssh/authorized_keys
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
     src=$home/.ssh/authorized_keys
     keys=$(grep -v '^[[:space:]]*#' "$src" 2>/dev/null | grep -v 'Please login as' \
         | grep -oE '(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+) AAAA.*' || true)
-    if [ -z "$keys" ]; then
-        say "未在 $src 找到公钥，跳过 root 登录设置"
-        return 0
-    fi
+    [ -n "$keys" ] || die "未在 $src 找到公钥，请确认登录方式是否选对"
     install -d -m 700 /root/.ssh
     touch "$f"
     [ -f "$f.bak" ] || cp -p "$f" "$f.bak"
@@ -36,31 +49,54 @@ enable_root_key() {
     { grep -v 'Please login as' "$f" || true; echo "$keys"; } | awk 'NF && !seen[$0]++' > "$f.new"
     mv "$f.new" "$f"
     chmod 600 "$f"
-    # 文件名以 00 开头: sshd 以先读到的值为准
-    printf 'PermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/00-root-key.conf
-    mkdir -p /run/sshd
-    if ! sshd -t; then
-        rm -f /etc/ssh/sshd_config.d/00-root-key.conf
-        die "SSH 配置检查失败，已撤销改动"
-    fi
-    systemctl try-reload-or-restart ssh
-    # 先存进变量: pipefail 下 grep -q 提前退出会造成误报
-    local eff
-    eff=$(sshd -T)
-    grep -qE '^permitrootlogin (without-password|prohibit-password)' <<<"$eff" \
-        || die "root 登录设置未生效，当前值: $(grep '^permitrootlogin' <<<"$eff")"
-    ROOT_OK=1
-    say "已允许 root 用公钥登录"
-    if [ "$user" != root ]; then
-        say "提示: 请改用 root 账户重新登录，公钥文件不变"
-        echo "    请另开窗口登录 root，成功后在 root 窗口重新执行安装命令"
-        read -r -p "按回车退出 (输入 c 回车则在当前窗口继续安装): " ANS
-        [ "$ANS" = c ] || exit 0
+    apply_ssh 00-root-key.conf 'PermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' 'without-password|prohibit-password'
+}
+
+enable_root_password() {
+    local p1 p2
+    # 先装防暴力破解，再开放密码登录
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban
+    systemctl enable --now fail2ban
+    while true; do
+        read -r -s -p "设置 root 密码 (至少 12 位): " p1; echo
+        read -r -s -p "再输入一次: " p2; echo
+        if [ "$p1" != "$p2" ]; then echo "两次输入不一致"
+        elif [ "${#p1}" -lt 12 ]; then echo "密码太短"
+        else break
+        fi
+    done
+    printf 'root:%s\n' "$p1" | chpasswd || die "设置密码失败"
+    apply_ssh 00-root-login.conf 'PermitRootLogin yes\nPasswordAuthentication yes\n' 'yes'
+}
+
+setup_root_login() {
+    local how ans
+    echo "当前服务器用什么方式登录？"
+    echo "  1) 密钥文件"
+    echo "  2) 用户名 + 密码"
+    echo "  3) 跳过 (已经可以用 root 登录)"
+    while true; do
+        read -r -p "请选择 [1/2/3]: " LOGIN
+        case "$LOGIN" in
+            1) enable_root_key; how="公钥文件不变" ;;
+            2) enable_root_password; how="密码是刚才设置的 root 密码" ;;
+            3) return 0 ;;
+            *) echo "请输入 1、2 或 3"; continue ;;
+        esac
+        break
+    done
+    ROOT_HINT="请改用 root 账户重新登录，$how"
+    say "$ROOT_HINT"
+    if [ "${SUDO_USER:-root}" != root ]; then
+        echo "    请另开窗口登录 root，成功后在 root 窗口重新执行安装命令 (到时选 3)"
+        read -r -p "按回车退出 (输入 c 回车则在当前窗口继续安装): " ans
+        [ "$ans" = c ] || exit 0
     fi
 }
 
-ROOT_OK=0
-enable_root_key
+ROOT_HINT=""
+setup_root_login
 
 # ---------- 选择参数 ----------
 if [ -f "$CONF" ]; then
@@ -265,10 +301,8 @@ echo "面板链接:   http://$SERVER_IP:$CUR_PORT/$PANEL_PATH/"
 if [ -n "$PASS" ]; then echo "账号: admin   密码: $PASS"; else echo "面板账号密码沿用原设置"; fi
 echo "请在云安全组放行: $PORT/$PROTO、TCP 31400-31409、TCP $CUR_PORT(建议只允许你自己的IP)"
 
-echo
-if [ "$ROOT_OK" = 1 ]; then
-    say "提醒: 以后请用 root 账号登录服务器: ssh -i 你的私钥 root@$SERVER_IP"
-    echo "    请保留当前窗口，另开一个窗口测试，能登录后再关闭"
-else
-    say "提醒: root 公钥登录没有开启 (未找到公钥)，请继续用原账号登录"
+if [ -n "$ROOT_HINT" ]; then
+    echo
+    say "提醒: $ROOT_HINT (ssh root@$SERVER_IP)"
+    echo "    请先在新窗口测试，能登录后再关闭当前窗口"
 fi
