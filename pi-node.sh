@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pi 节点服务器一键脚本: OpenVPN + 固定客户端IP + socat-panel
+# Pi 节点服务器一键脚本: root 公钥登录 + OpenVPN + 固定客户端IP + socat-panel
 # 支持 Ubuntu 22.04 及以上。用法: sudo bash pi-node.sh
 set -euo pipefail
 
@@ -16,6 +16,38 @@ busy() { [ -n "$(ss -H -ln"$1" "sport = :$2")" ]; }   # $1: t 或 u
 [ "$(id -u)" -eq 0 ] || die "请用 sudo 运行"
 . /etc/os-release
 [ "$ID" = ubuntu ] && dpkg --compare-versions "$VERSION_ID" ge 22.04 || die "仅支持 Ubuntu 22.04 及以上"
+
+# ---------- 允许 root 使用公钥登录 ----------
+enable_root_key() {
+    local user home src keys f=/root/.ssh/authorized_keys
+    user=${SUDO_USER:-root}
+    home=$(getent passwd "$user" | cut -d: -f6)
+    src=$home/.ssh/authorized_keys
+    keys=$(grep -v '^[[:space:]]*#' "$src" 2>/dev/null | grep -v 'Please login as' \
+        | grep -oE '(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+) AAAA.*' || true)
+    if [ -z "$keys" ]; then
+        say "未在 $src 找到公钥，跳过 root 登录设置"
+        return 0
+    fi
+    install -d -m 700 /root/.ssh
+    touch "$f"
+    [ -f "$f.bak" ] || cp -p "$f" "$f.bak"
+    # 去掉云厂商禁止 root 登录的限制行，再合并公钥
+    { grep -v 'Please login as' "$f" || true; echo "$keys"; } | awk 'NF && !seen[$0]++' > "$f.new"
+    mv "$f.new" "$f"
+    chmod 600 "$f"
+    # 文件名以 00 开头: sshd 以先读到的值为准
+    printf 'PermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/00-root-key.conf
+    mkdir -p /run/sshd
+    if ! sshd -t; then
+        rm -f /etc/ssh/sshd_config.d/00-root-key.conf
+        die "SSH 配置检查失败，已撤销改动"
+    fi
+    systemctl try-reload-or-restart ssh
+    sshd -T | grep -qE '^permitrootlogin (without-password|prohibit-password)' \
+        || die "root 登录设置未生效，请检查 /etc/ssh/sshd_config"
+    say "已允许 root 用公钥登录"
+}
 
 # ---------- 选择参数 ----------
 if [ -f "$CONF" ]; then
@@ -36,6 +68,8 @@ else
     fi
     if busy "${PROTO:0:1}" "$PORT"; then die "端口 $PORT/$PROTO 已被占用"; fi
 fi
+
+enable_root_key
 
 # ---------- 依赖 ----------
 say "安装依赖"
@@ -218,4 +252,5 @@ echo "客户端配置: $OVPN"
 echo "固定内网IP: $CLIENT_IP"
 echo "面板链接:   http://$SERVER_IP:$CUR_PORT/$PANEL_PATH/"
 if [ -n "$PASS" ]; then echo "账号: admin   密码: $PASS"; else echo "面板账号密码沿用原设置"; fi
+echo "root 登录:  ssh -i 你的私钥 root@$SERVER_IP"
 echo "请在云安全组放行: $PORT/$PROTO、TCP 31400-31409、TCP $CUR_PORT(建议只允许你自己的IP)"
