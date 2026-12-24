@@ -44,10 +44,19 @@ enable_root_key() {
         die "SSH 配置检查失败，已撤销改动"
     fi
     systemctl try-reload-or-restart ssh
-    sshd -T | grep -qE '^permitrootlogin (without-password|prohibit-password)' \
-        || die "root 登录设置未生效，请检查 /etc/ssh/sshd_config"
+    # 先存进变量: pipefail 下 grep -q 提前退出会造成误报
+    local eff
+    eff=$(sshd -T)
+    grep -qE '^permitrootlogin (without-password|prohibit-password)' <<<"$eff" \
+        || die "root 登录设置未生效，当前值: $(grep '^permitrootlogin' <<<"$eff")"
     ROOT_OK=1
     say "已允许 root 用公钥登录"
+    if [ "$user" != root ]; then
+        say "提示: 请改用 root 账户重新登录，公钥文件不变"
+        echo "    请另开窗口登录 root，成功后在 root 窗口重新执行安装命令"
+        read -r -p "按回车退出 (输入 c 回车则在当前窗口继续安装): " ANS
+        [ "$ANS" = c ] || exit 0
+    fi
 }
 
 ROOT_OK=0
@@ -168,7 +177,7 @@ systemctl daemon-reload
 systemctl enable pi-node-nat
 systemctl restart pi-node-nat
 
-if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+if command -v ufw >/dev/null && grep -q "Status: active" <<<"$(ufw status)"; then
     ufw allow "$PORT/$PROTO"
     ufw allow "$PANEL_PORT/tcp"
     ufw allow 31400:31409/tcp
