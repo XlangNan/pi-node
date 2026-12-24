@@ -46,8 +46,12 @@ enable_root_key() {
     systemctl try-reload-or-restart ssh
     sshd -T | grep -qE '^permitrootlogin (without-password|prohibit-password)' \
         || die "root 登录设置未生效，请检查 /etc/ssh/sshd_config"
+    ROOT_OK=1
     say "已允许 root 用公钥登录"
 }
+
+ROOT_OK=0
+enable_root_key
 
 # ---------- 选择参数 ----------
 if [ -f "$CONF" ]; then
@@ -68,8 +72,6 @@ else
     fi
     if busy "${PROTO:0:1}" "$PORT"; then die "端口 $PORT/$PROTO 已被占用"; fi
 fi
-
-enable_root_key
 
 # ---------- 依赖 ----------
 say "安装依赖"
@@ -252,5 +254,12 @@ echo "客户端配置: $OVPN"
 echo "固定内网IP: $CLIENT_IP"
 echo "面板链接:   http://$SERVER_IP:$CUR_PORT/$PANEL_PATH/"
 if [ -n "$PASS" ]; then echo "账号: admin   密码: $PASS"; else echo "面板账号密码沿用原设置"; fi
-echo "root 登录:  ssh -i 你的私钥 root@$SERVER_IP"
 echo "请在云安全组放行: $PORT/$PROTO、TCP 31400-31409、TCP $CUR_PORT(建议只允许你自己的IP)"
+
+echo
+if [ "$ROOT_OK" = 1 ]; then
+    say "提醒: 以后请用 root 账号登录服务器: ssh -i 你的私钥 root@$SERVER_IP"
+    echo "    请保留当前窗口，另开一个窗口测试，能登录后再关闭"
+else
+    say "提醒: root 公钥登录没有开启 (未找到公钥)，请继续用原账号登录"
+fi
